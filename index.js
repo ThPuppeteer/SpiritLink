@@ -13,36 +13,71 @@ const {
     entersState
 } = require('@discordjs/voice');
 
-// Vytvoření Discord klienta s potřebnými intenty
-const client = new Client({
+// Konfigurace z .env
+const STAFF_CHANNEL_ID = process.env.STAFF_CHANNEL_ID;
+const OWNER_ID = process.env.OWNER_ID || '830153992810135663';
+const BACKUP_DISCORD_TOKEN = process.env.BACKUP_DISCORD_TOKEN;
+const HANDOVER_OVERLAP_MS = Number(process.env.HANDOVER_OVERLAP_MS) || 15_000;
+
+function isConfiguredSecret(value, placeholder) {
+    return Boolean(value && value !== placeholder);
+}
+
+const hasBackupBot = isConfiguredSecret(BACKUP_DISCORD_TOKEN, 'VAS_BACKUP_BOT_TOKEN_ZDE');
+
+// Vytvoření hlavního a volitelného backup Discord klienta
+const primaryClient = new Client({
     intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildVoiceStates
     ]
 });
 
-// ID Staff kanálu pro notifikace o potřebném restartu
-const STAFF_CHANNEL_ID = process.env.STAFF_CHANNEL_ID;
+const backupClient = hasBackupBot
+    ? new Client({
+        intents: [
+            GatewayIntentBits.Guilds,
+            GatewayIntentBits.GuildVoiceStates
+        ]
+    })
+    : null;
 
-// ID majitele bota – jediný, kdo může používat /join a /leave
-const OWNER_ID = process.env.OWNER_ID || '830153992810135663';
+// Oddělený stav pro každého bota (vlastní group je nutný pro 2 voice spojení na jednom serveru)
+const primaryState = {
+    name: 'PRIMARY',
+    group: 'primary',
+    client: primaryClient,
+    connection: null,
+    joinTimeout: null,
+    isConnecting: false
+};
+
+const backupState = {
+    name: 'BACKUP',
+    group: 'backup',
+    client: backupClient,
+    connection: null,
+    joinTimeout: null,
+    isConnecting: false
+};
 
 // Dynamická konfigurace za běhu
 let currentGuildId = process.env.GUILD_ID;
 let currentVoiceChannelId = process.env.VOICE_CHANNEL_ID;
 
-// Stav hlasového připojení
-let connection = null;
-let reconnectTimeout = null;
-let joinTimeout = null;
-let isConnecting = false;
+// Sdílené příznaky a časovače
 let manuallyDisconnected = false;
+let primaryReconnectTimeout = null;
+let backupReleaseTimeout = null;
+let handoverInProgress = false;
 
 // Počítač selhání heartbeatu – po 5 selháních za sebou (= 5 minut) pošleme ping
 let heartbeatFailCount = 0;
 
-// Ochrana před spamem – ping se pošle jen jednou, dokud se bot úspěšně nepřipojí
+// Ochrana před spamem – ping se pošle jen jednou, dokud se hlavní bot úspěšně nepřipojí
 let restartPingSent = false;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Definice slash příkazů
 const slashCommands = [
@@ -58,51 +93,77 @@ const slashCommands = [
         ),
     new SlashCommandBuilder()
         .setName('leave')
-        .setDescription('Odpojí bota z hlasového kanálu a pozastaví automatické připojování.')
+        .setDescription('Odpojí oba boty z hlasového kanálu a pozastaví automatické připojování.')
 ].map(cmd => cmd.toJSON());
 
 function isConfiguredId(value, placeholder) {
     return Boolean(value && value !== placeholder);
 }
 
-function getVoiceJoinConfig(guild) {
+function getVoiceJoinConfig(guild, group) {
     return {
         channelId: currentVoiceChannelId,
         guildId: guild.id,
         adapterCreator: guild.voiceAdapterCreator,
+        group,
         selfMute: process.env.SELF_MUTE === 'true',
         selfDeaf: process.env.SELF_DEAF === 'true'
     };
 }
 
-function clearReconnectTimeout() {
-    if (reconnectTimeout) {
-        clearTimeout(reconnectTimeout);
-        reconnectTimeout = null;
+function clearPrimaryReconnectTimeout() {
+    if (primaryReconnectTimeout) {
+        clearTimeout(primaryReconnectTimeout);
+        primaryReconnectTimeout = null;
     }
 }
 
-function clearJoinTimeout() {
-    if (joinTimeout) {
-        clearTimeout(joinTimeout);
-        joinTimeout = null;
+function clearBackupReleaseTimeout() {
+    if (backupReleaseTimeout) {
+        clearTimeout(backupReleaseTimeout);
+        backupReleaseTimeout = null;
     }
 }
 
-function destroyConnection() {
-    clearJoinTimeout();
-    if (connection) {
-        const oldConn = connection;
-        connection = null;
+function clearBotJoinTimeout(botState) {
+    if (botState.joinTimeout) {
+        clearTimeout(botState.joinTimeout);
+        botState.joinTimeout = null;
+    }
+}
+
+function destroyBotConnection(botState) {
+    clearBotJoinTimeout(botState);
+    if (botState.connection) {
+        const oldConn = botState.connection;
+        botState.connection = null;
         oldConn.removeAllListeners();
         if (oldConn.state.status !== VoiceConnectionStatus.Destroyed) {
             try {
                 oldConn.destroy();
             } catch (err) {
-                console.error('[CHYBA] Nepodařilo se korektně ukončit voice connection:', err);
+                console.error(`[${botState.name}] [CHYBA] Nepodařilo se korektně ukončit voice connection:`, err);
             }
         }
     }
+}
+
+function hasVoicePermissions(channel, guild) {
+    const me = guild.members.me;
+    if (!me) return true;
+    const perms = channel.permissionsFor(me);
+    if (!perms) return true;
+    return perms.has(PermissionFlagsBits.ViewChannel) && perms.has(PermissionFlagsBits.Connect);
+}
+
+function isBotReadyInTargetChannel(botState) {
+    if (!botState.client || !botState.client.isReady()) return false;
+    if (!botState.connection || botState.connection.state.status !== VoiceConnectionStatus.Ready) return false;
+    if (botState.connection.joinConfig.channelId !== currentVoiceChannelId) return false;
+
+    const guild = botState.client.guilds.cache.get(currentGuildId);
+    const botVoiceChannelId = guild?.members.me?.voice?.channelId;
+    return botVoiceChannelId === currentVoiceChannelId;
 }
 
 // Funkce pro odeslání pingů do Staff kanálu
@@ -115,7 +176,7 @@ async function sendRestartPing(reason) {
     if (restartPingSent) return; // Nespamovat
     restartPingSent = true;
     try {
-        const staffChannel = await client.channels.fetch(STAFF_CHANNEL_ID);
+        const staffChannel = await primaryClient.channels.fetch(STAFF_CHANNEL_ID);
         if (staffChannel && staffChannel.isTextBased()) {
             await staffChannel.send(
                 `⚠️ **SpiritLink Bot – Potřebuje restart!**\n` +
@@ -130,109 +191,210 @@ async function sendRestartPing(reason) {
     }
 }
 
-// Pomocná funkce pro naplánování znovupřipojení
-function scheduleReconnect(delayMs, forceRecreate = false) {
+// Naplánování znovupřipojení hlavního bota
+function schedulePrimaryReconnect(delayMs, forceRecreate = false) {
     if (manuallyDisconnected) return;
-    if (!reconnectTimeout) {
-        reconnectTimeout = setTimeout(() => {
-            reconnectTimeout = null;
-            connectToVoiceChannel({ forceRecreate });
+    if (!primaryReconnectTimeout) {
+        primaryReconnectTimeout = setTimeout(() => {
+            primaryReconnectTimeout = null;
+            if (forceRecreate) {
+                performSeamlessPrimaryRefresh(`scheduled reconnect after ${delayMs}ms`);
+            } else {
+                connectBotToVoice(primaryState, { forceRecreate: false });
+            }
         }, delayMs);
     }
 }
 
-function hasVoicePermissions(channel, guild) {
-    const me = guild.members.me;
-    if (!me) return true;
-    const perms = channel.permissionsFor(me);
-    if (!perms) return true;
-    return perms.has(PermissionFlagsBits.ViewChannel) && perms.has(PermissionFlagsBits.Connect);
+// Aktivace backup bota (okamžitě nastoupí do voice kanálu a zůstane tam)
+async function ensureBackupActive(reason) {
+    if (!backupClient || !backupClient.isReady() || manuallyDisconnected) {
+        return false;
+    }
+
+    clearBackupReleaseTimeout();
+
+    if (isBotReadyInTargetChannel(backupState)) {
+        return true;
+    }
+
+    console.log(`[BACKUP] Aktivuji backup bota (${reason})...`);
+    return connectBotToVoice(backupState, { forceRecreate: false, waitForReadyMs: 15_000 });
 }
 
-function attachConnectionListeners(conn, selfMute, selfDeaf) {
+// Odložení odpojení backup bota o HANDOVER_OVERLAP_MS (výchozí 15 s) po návratu hlavního bota
+function scheduleBackupRelease(reason) {
+    if (!backupState.connection) return;
+
+    clearBackupReleaseTimeout();
+    console.log(
+        `[HANDOVER] Hlavní bot je zpět (${reason}). Backup zůstane v kanálu ještě ${HANDOVER_OVERLAP_MS / 1000}s kvůli překryvu...`
+    );
+
+    backupReleaseTimeout = setTimeout(() => {
+        backupReleaseTimeout = null;
+        if (isBotReadyInTargetChannel(primaryState) && !handoverInProgress && !manuallyDisconnected) {
+            console.log('[BACKUP] Překryv dokončen, backup se odpojuje do pohotovosti.');
+            destroyBotConnection(backupState);
+        } else {
+            console.log('[BACKUP] Hlavní bot není stabilní (nebo probíhá handover), backup zůstává v kanálu.');
+        }
+    }, HANDOVER_OVERLAP_MS);
+}
+
+// Bezvýpadkový restart spojení hlavního bota: nejdřív nastoupí backup, 15 s běží oba, pak se hlavní přepojí
+async function performSeamlessPrimaryRefresh(reason) {
+    if (handoverInProgress || manuallyDisconnected) return;
+    handoverInProgress = true;
+
+    try {
+        const backupReady = await ensureBackupActive(`plánovaný handover: ${reason}`);
+        if (backupReady) {
+            console.log(
+                `[HANDOVER] Backup je připraven v kanálu. Čekám ${HANDOVER_OVERLAP_MS / 1000}s překryv před odpojením hlavního bota...`
+            );
+            await sleep(HANDOVER_OVERLAP_MS);
+        } else if (backupClient) {
+            console.log('[HANDOVER] [VAROVÁNÍ] Backup bota se nepodařilo připravit včas. Pokračuji v obnově hlavního bota.');
+        }
+
+        if (manuallyDisconnected) return;
+
+        destroyBotConnection(primaryState);
+        const primaryReady = await connectBotToVoice(primaryState, { forceRecreate: true, waitForReadyMs: 15_000 });
+
+        if (primaryReady && backupState.connection) {
+            scheduleBackupRelease('seamless refresh dokončen');
+        }
+    } finally {
+        handoverInProgress = false;
+    }
+}
+
+function attachBotListeners(botState, selfMute, selfDeaf) {
+    const conn = botState.connection;
+    if (!conn) return;
+
     conn.removeAllListeners();
 
     conn.on(VoiceConnectionStatus.Ready, () => {
-        if (conn !== connection) return;
-        clearJoinTimeout();
-        clearReconnectTimeout();
-        // Bot se úspěšně připojil – resetujeme počítač a příznak pingu
-        heartbeatFailCount = 0;
-        restartPingSent = false;
-        console.log(`[INFO] Bot se úspěšně připojil do voice kanálu a nyní AFKuje (Mute: ${selfMute}, Deaf: ${selfDeaf}).`);
+        if (conn !== botState.connection) return;
+        clearBotJoinTimeout(botState);
+
+        if (botState === primaryState) {
+            clearPrimaryReconnectTimeout();
+            heartbeatFailCount = 0;
+            restartPingSent = false;
+            console.log(`[PRIMARY] Úspěšně připojen do voice kanálu a AFKuje (Mute: ${selfMute}, Deaf: ${selfDeaf}).`);
+            if (backupState.connection && !handoverInProgress) {
+                scheduleBackupRelease('PRIMARY Ready');
+            }
+        } else {
+            console.log(`[BACKUP] Úspěšně připojen do voice kanálu a drží záložní pozici (Mute: ${selfMute}, Deaf: ${selfDeaf}).`);
+        }
     });
 
     conn.on(VoiceConnectionStatus.Disconnected, async () => {
-        if (conn !== connection || manuallyDisconnected) return;
-        clearJoinTimeout();
-        console.log('[VAROVÁNÍ] Voice connection se odpojilo. Čekám na obnovení spojení...');
+        if (conn !== botState.connection || manuallyDisconnected) return;
+        clearBotJoinTimeout(botState);
 
-        try {
-            await Promise.race([
-                entersState(conn, VoiceConnectionStatus.Signalling, 5_000),
-                entersState(conn, VoiceConnectionStatus.Connecting, 5_000),
-            ]);
-            // Spojení se automaticky obnovuje (např. změna voice regionu / krátký výpadek)
-            console.log('[INFO] Voice connection se automaticky znovu připojuje.');
-        } catch {
-            if (conn !== connection || manuallyDisconnected) return;
+        if (botState === primaryState) {
+            console.log('[PRIMARY] [VAROVÁNÍ] Voice connection se odpojilo. Okamžitě aktivuji backup a čekám na obnovení...');
+            ensureBackupActive('PRIMARY Disconnected').catch(() => {});
 
-            if (conn.state.status !== VoiceConnectionStatus.Destroyed && conn.rejoinAttempts < 5) {
-                console.log(`[INFO] Pokouším se o rejoin (pokus #${conn.rejoinAttempts + 1}/5)...`);
-                const rejoined = conn.rejoin({
-                    channelId: currentVoiceChannelId,
-                    selfMute,
-                    selfDeaf
-                });
-                if (rejoined) return;
+            try {
+                await Promise.race([
+                    entersState(conn, VoiceConnectionStatus.Signalling, 5_000),
+                    entersState(conn, VoiceConnectionStatus.Connecting, 5_000),
+                ]);
+                console.log('[PRIMARY] Voice connection se automaticky znovu připojuje.');
+            } catch {
+                if (conn !== botState.connection || manuallyDisconnected) return;
+
+                if (conn.state.status !== VoiceConnectionStatus.Destroyed && conn.rejoinAttempts < 5) {
+                    console.log(`[PRIMARY] Pokouším se o rejoin (pokus #${conn.rejoinAttempts + 1}/5)...`);
+                    const rejoined = conn.rejoin({
+                        channelId: currentVoiceChannelId,
+                        selfMute,
+                        selfDeaf
+                    });
+                    if (rejoined) return;
+                }
+
+                console.log('[PRIMARY] [VAROVÁNÍ] Rejoin selhal nebo byl překročen limit pokusů. Spouštím bezvýpadkový handover...');
+                performSeamlessPrimaryRefresh('PRIMARY Disconnected fallback').catch(() => {});
             }
+        } else {
+            // Backup bot se odpojil – obnovit jen pokud je stále potřeba
+            const backupNeeded = handoverInProgress || !isBotReadyInTargetChannel(primaryState);
+            if (!backupNeeded) return;
 
-            console.log('[VAROVÁNÍ] Rejoin selhal nebo byl překročen limit pokusů. Vytvářím nové voice spojení...');
-            destroyConnection();
-            scheduleReconnect(3000, true);
+            console.log('[BACKUP] [VAROVÁNÍ] Backup se odpojil v době, kdy je potřeba. Obnovuji připojení...');
+            try {
+                await Promise.race([
+                    entersState(conn, VoiceConnectionStatus.Signalling, 5_000),
+                    entersState(conn, VoiceConnectionStatus.Connecting, 5_000),
+                ]);
+            } catch {
+                if (conn !== botState.connection || manuallyDisconnected) return;
+                if (handoverInProgress || !isBotReadyInTargetChannel(primaryState)) {
+                    connectBotToVoice(backupState, { forceRecreate: true }).catch(() => {});
+                }
+            }
         }
     });
 
     conn.on(VoiceConnectionStatus.Destroyed, () => {
-        clearJoinTimeout();
-        if (conn === connection) {
-            connection = null;
+        clearBotJoinTimeout(botState);
+        if (conn === botState.connection) {
+            botState.connection = null;
         }
-        if (!manuallyDisconnected) {
-            console.log('[VAROVÁNÍ] Voice connection bylo ukončeno (Destroyed). Plánuji znovupřipojení...');
-            scheduleReconnect(3000, true);
+        if (manuallyDisconnected) return;
+
+        if (botState === primaryState) {
+            if (!handoverInProgress) {
+                console.log('[PRIMARY] [VAROVÁNÍ] Voice connection bylo ukončeno (Destroyed). Aktivuji backup a plánuji reconnect...');
+                ensureBackupActive('PRIMARY Destroyed').catch(() => {});
+                schedulePrimaryReconnect(3000, true);
+            }
+        } else if (handoverInProgress || !isBotReadyInTargetChannel(primaryState)) {
+            console.log('[BACKUP] [VAROVÁNÍ] Backup connection bylo ukončeno, ale stále je potřeba. Znovu se připojuji...');
+            connectBotToVoice(backupState, { forceRecreate: true }).catch(() => {});
         }
     });
 
     conn.on('error', (error) => {
-        console.error('[CHYBA] Hlasové připojení narazilo na chybu:', error);
+        console.error(`[${botState.name}] [CHYBA] Hlasové připojení narazilo na chybu:`, error);
     });
 }
 
-// Funkce pro připojení do voice kanálu
-async function connectToVoiceChannel({ forceRecreate = false } = {}) {
-    if (manuallyDisconnected) return;
-    if (isConnecting && !forceRecreate) return;
+// Připojení konkrétního bota (PRIMARY nebo BACKUP) do cílového voice kanálu
+async function connectBotToVoice(botState, { forceRecreate = false, waitForReadyMs = 0 } = {}) {
+    if (!botState.client || !botState.client.isReady()) return false;
+    if (manuallyDisconnected) return false;
+    if (botState.isConnecting && !forceRecreate) return false;
 
-    clearReconnectTimeout();
+    if (botState === primaryState) {
+        clearPrimaryReconnectTimeout();
+    }
 
     const channelId = currentVoiceChannelId;
     const guildId = currentGuildId;
 
     if (!isConfiguredId(channelId, 'DOPLŇ_ID_VOICE_KANALU') || !isConfiguredId(guildId, 'DOPLŇ_ID_SERVERU')) {
-        console.log('[INFO] Hlasový kanál nebo server není nastaven. Připojení přeskočeno.');
-        return;
+        console.log(`[${botState.name}] Hlasový kanál nebo server není nastaven. Připojení přeskočeno.`);
+        return false;
     }
 
-    isConnecting = true;
+    botState.isConnecting = true;
     try {
-        let guild = client.guilds.cache.get(guildId);
+        let guild = botState.client.guilds.cache.get(guildId);
         if (!guild) {
             try {
-                guild = await client.guilds.fetch(guildId);
-            } catch (error) {
-                console.error(`[CHYBA] Server s ID ${guildId} nebyl nalezen. Ujistěte se, že bot je na tomto serveru.`);
-                return;
+                guild = await botState.client.guilds.fetch(guildId);
+            } catch {
+                console.error(`[${botState.name}] [CHYBA] Server s ID ${guildId} nebyl nalezen. Ujistěte se, že bot je na tomto serveru.`);
+                return false;
             }
         }
 
@@ -240,74 +402,96 @@ async function connectToVoiceChannel({ forceRecreate = false } = {}) {
         if (!channel) {
             try {
                 channel = await guild.channels.fetch(channelId);
-            } catch (error) {
-                console.error(`[CHYBA] Voice kanál s ID ${channelId} nebyl nalezen na serveru.`);
-                return;
+            } catch {
+                console.error(`[${botState.name}] [CHYBA] Voice kanál s ID ${channelId} nebyl nalezen na serveru.`);
+                return false;
             }
         }
 
         if (!channel || !channel.isVoiceBased()) {
-            console.error(`[CHYBA] Kanál s ID ${channelId} není hlasový kanál.`);
-            return;
+            console.error(`[${botState.name}] [CHYBA] Kanál s ID ${channelId} není hlasový kanál.`);
+            return false;
         }
 
         if (!hasVoicePermissions(channel, guild)) {
-            console.error(`[CHYBA] Bot nemá oprávnění ViewChannel nebo Connect pro kanál ${channel.name} (${channel.id}).`);
-            return;
+            console.error(`[${botState.name}] [CHYBA] Bot nemá oprávnění ViewChannel nebo Connect pro kanál ${channel.name} (${channel.id}).`);
+            return false;
         }
 
         const botVoiceState = guild.members.me?.voice;
         if (
             !forceRecreate &&
-            connection &&
-            connection.state.status === VoiceConnectionStatus.Ready &&
-            connection.joinConfig.channelId === channel.id &&
+            botState.connection &&
+            botState.connection.state.status === VoiceConnectionStatus.Ready &&
+            botState.connection.joinConfig.channelId === channel.id &&
             botVoiceState?.channelId === channel.id
         ) {
-            console.log('[INFO] Bot už je ve správném voice kanálu a je připraven. Znovu se nepřipojuji.');
-            return;
+            console.log(`[${botState.name}] Už je ve správném voice kanálu a je připraven.`);
+            return true;
         }
 
-        if (manuallyDisconnected) return;
+        if (manuallyDisconnected) return false;
 
         if (
             forceRecreate ||
-            !connection ||
-            connection.state.status === VoiceConnectionStatus.Destroyed ||
-            connection.joinConfig.channelId !== channel.id ||
-            connection.joinConfig.guildId !== guild.id
+            !botState.connection ||
+            botState.connection.state.status === VoiceConnectionStatus.Destroyed ||
+            botState.connection.joinConfig.channelId !== channel.id ||
+            botState.connection.joinConfig.guildId !== guild.id
         ) {
-            destroyConnection();
+            destroyBotConnection(botState);
         }
 
-        console.log(`[INFO] Připojuji se do voice kanálu: ${channel.name} (${channel.id})...`);
+        console.log(`[${botState.name}] Připojuji se do voice kanálu: ${channel.name} (${channel.id})...`);
 
-        const joinConfig = getVoiceJoinConfig(guild);
-        connection = joinVoiceChannel(joinConfig);
-        attachConnectionListeners(connection, joinConfig.selfMute, joinConfig.selfDeaf);
+        const joinConfig = getVoiceJoinConfig(guild, botState.group);
+        const conn = joinVoiceChannel(joinConfig);
+        botState.connection = conn;
+        attachBotListeners(botState, joinConfig.selfMute, joinConfig.selfDeaf);
 
-        // Pokud se bot do 15 sekund nepřipojí, zničíme zaseklé spojení a zkusíme to znovu
-        clearJoinTimeout();
-        joinTimeout = setTimeout(() => {
-            if (!manuallyDisconnected && connection && connection.state.status !== VoiceConnectionStatus.Ready) {
-                console.log('[VAROVÁNÍ] Připojení do voice kanálu trvá příliš dlouho. Resetuji a zkouším znovu...');
-                destroyConnection();
-                scheduleReconnect(3000, true);
+        // Ochrana proti zaseknutí v Connecting/Signalling
+        clearBotJoinTimeout(botState);
+        botState.joinTimeout = setTimeout(() => {
+            if (!manuallyDisconnected && botState.connection === conn && conn.state.status !== VoiceConnectionStatus.Ready) {
+                console.log(`[${botState.name}] [VAROVÁNÍ] Připojení do voice kanálu trvá příliš dlouho...`);
+                if (botState === primaryState) {
+                    if (!handoverInProgress) {
+                        performSeamlessPrimaryRefresh('PRIMARY join timeout').catch(() => {});
+                    }
+                } else if (handoverInProgress || !isBotReadyInTargetChannel(primaryState)) {
+                    destroyBotConnection(backupState);
+                    connectBotToVoice(backupState, { forceRecreate: true }).catch(() => {});
+                }
             }
         }, 15_000);
+
+        if (waitForReadyMs > 0) {
+            try {
+                await entersState(conn, VoiceConnectionStatus.Ready, waitForReadyMs);
+                return true;
+            } catch {
+                console.error(`[${botState.name}] [VAROVÁNÍ] Nepodařilo se dosáhnout stavu Ready do ${waitForReadyMs}ms.`);
+                return false;
+            }
+        }
+
+        return true;
     } catch (error) {
-        console.error('[CHYBA] Nepodařilo se inicializovat připojení do voice kanálu:', error);
-        scheduleReconnect(10_000, true);
+        console.error(`[${botState.name}] [CHYBA] Nepodařilo se inicializovat připojení do voice kanálu:`, error);
+        if (botState === primaryState) {
+            schedulePrimaryReconnect(10_000, true);
+        }
+        return false;
     } finally {
-        isConnecting = false;
+        botState.isConnecting = false;
     }
 }
 
-// Registrace slash příkazů (/join, /leave)
+// Registrace slash příkazů (/join, /leave) na hlavním botovi
 async function registerSlashCommands() {
     try {
         if (isConfiguredId(currentGuildId, 'DOPLŇ_ID_SERVERU')) {
-            const guild = client.guilds.cache.get(currentGuildId) || await client.guilds.fetch(currentGuildId);
+            const guild = primaryClient.guilds.cache.get(currentGuildId) || await primaryClient.guilds.fetch(currentGuildId);
             if (guild) {
                 await guild.commands.set(slashCommands);
                 console.log(`[INFO] Slash příkazy (/join, /leave) zaregistrovány na serveru ${guild.name} (${guild.id}).`);
@@ -319,15 +503,15 @@ async function registerSlashCommands() {
     }
 
     try {
-        await client.application.commands.set(slashCommands);
+        await primaryClient.application.commands.set(slashCommands);
         console.log('[INFO] Slash příkazy (/join, /leave) zaregistrovány globálně.');
     } catch (err) {
         console.error('[CHYBA] Nepodařilo se zaregistrovat slash příkazy:', err);
     }
 }
 
-// Zpracování slash příkazů
-client.on('interactionCreate', async (interaction) => {
+// Zpracování slash příkazů (zamčeno na OWNER_ID)
+primaryClient.on('interactionCreate', async (interaction) => {
     if (!interaction.isChatInputCommand()) return;
 
     if (interaction.user.id !== OWNER_ID) {
@@ -367,44 +551,46 @@ client.on('interactionCreate', async (interaction) => {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
         manuallyDisconnected = false;
+        clearBackupReleaseTimeout();
+        clearPrimaryReconnectTimeout();
+        destroyBotConnection(backupState);
+
         currentGuildId = interaction.guildId;
         currentVoiceChannelId = targetChannel.id;
         heartbeatFailCount = 0;
         restartPingSent = false;
 
-        await connectToVoiceChannel({ forceRecreate: true });
+        await connectBotToVoice(primaryState, { forceRecreate: true });
 
         await interaction.editReply({
-            content: `Připojuji se do kanálu **${targetChannel.name}** a nastavuji ho jako výchozí.`
+            content: `Připojuji se do kanálu **${targetChannel.name}** a nastavuji ho jako výchozí (backup je v pohotovosti).`
         });
         return;
     }
 
     if (interaction.commandName === 'leave') {
         manuallyDisconnected = true;
-        clearReconnectTimeout();
-        clearJoinTimeout();
+        clearPrimaryReconnectTimeout();
+        clearBackupReleaseTimeout();
         heartbeatFailCount = 0;
-        destroyConnection();
+        destroyBotConnection(primaryState);
+        destroyBotConnection(backupState);
 
         await interaction.reply({
-            content: 'Odpojil jsem se z hlasového kanálu. Automatické připojování je pozastaveno do dalšího použití `/join`.',
+            content: 'Oba boti (hlavní i backup) se odpojili z hlasového kanálu. Automatické připojování je pozastaveno do dalšího použití `/join`.',
             flags: MessageFlags.Ephemeral
         });
     }
 });
 
-// Událost spuštění bota
-// Poznámka: 'ready' bylo přejmenováno na 'clientReady' v discord.js v14
-client.once('clientReady', async () => {
-    console.log(`[INFO] Bot ${client.user.tag} je online a připraven!`);
+// Událost spuštění hlavního bota
+primaryClient.once('clientReady', async () => {
+    console.log(`[PRIMARY] Bot ${primaryClient.user.tag} je online a připraven!`);
 
     await registerSlashCommands();
-    connectToVoiceChannel();
+    connectBotToVoice(primaryState);
 
-    // 25denní připomínka restartu – implementována jako hodinová kontrola,
-    // protože 25 dní v ms (2 160 000 000) přesahuje limit Node.js pro setInterval
-    // (~24.8 dní = 2 147 483 647 ms) a způsobuje okamžité opakované spouštění.
+    // 25denní připomínka restartu – hodinová kontrola kvůli limitu setInterval (~24.8 dne)
     const BOT_START_TIME = Date.now();
     const TWENTY_FIVE_DAYS_MS = 25 * 24 * 60 * 60 * 1000;
     let reminderSent = false;
@@ -415,80 +601,114 @@ client.once('clientReady', async () => {
             console.log('[INFO] Odesílám 25denní připomínku restartu do Staff kanálu...');
             sendRestartPing('Uplynulo 25 dní od posledního spuštění. Restartujte bota PŘED 30denním limitem Discord session, aby streak zůstal v pořádku! 🔁');
         }
-    }, 60 * 60 * 1000); // Kontrola každou hodinu
+    }, 60 * 60 * 1000);
 });
 
-// Sledujeme změny hlasového stavu, abychom bota vrátili do kanálu, pokud ho někdo odpojí nebo přesune
-client.on('voiceStateUpdate', (oldState, newState) => {
-    if (manuallyDisconnected) return;
-    if (newState.id !== client.user?.id) return;
+// Sledování hlasového stavu hlavního bota
+primaryClient.on('voiceStateUpdate', (oldState, newState) => {
+    if (manuallyDisconnected || handoverInProgress) return;
+    if (newState.id !== primaryClient.user?.id) return;
 
     const targetChannelId = currentVoiceChannelId;
     if (targetChannelId && newState.channelId !== targetChannelId) {
-        console.log(`[VAROVÁNÍ] Bot byl přesunut nebo odpojen z cílového kanálu (nyní je v: ${newState.channelId || 'žádném'}). Plánuji obnovení voice.`);
-        scheduleReconnect(1500);
+        console.log(`[PRIMARY] [VAROVÁNÍ] Byl přesunut nebo odpojen (nyní: ${newState.channelId || 'žádný'}). Aktivuji backup a obnovuji hlavního bota.`);
+        ensureBackupActive('PRIMARY voiceStateUpdate').catch(() => {});
+        schedulePrimaryReconnect(1500);
     }
 });
 
-// Po obnovení gateway shardu zkontrolujeme voice spojení
-client.on('shardResume', () => {
+primaryClient.on('shardResume', () => {
     if (!manuallyDisconnected) {
-        console.log('[INFO] Shard byl obnoven, kontroluji voice spojení...');
-        scheduleReconnect(3000);
+        console.log('[PRIMARY] Shard byl obnoven, kontroluji voice spojení...');
+        schedulePrimaryReconnect(3000);
     }
 });
 
-client.on('shardReady', () => {
+primaryClient.on('shardReady', () => {
     if (!manuallyDisconnected) {
-        console.log('[INFO] Shard je připraven, kontroluji voice spojení...');
-        scheduleReconnect(3000);
+        console.log('[PRIMARY] Shard je připraven, kontroluji voice spojení...');
+        schedulePrimaryReconnect(3000);
     }
 });
 
-// Hlídací pes (Heartbeat) - každou minutu zkontroluje stav hlasového připojení
+// Události backup bota (je pouze v pohotovosti, připojí se když hlavní bot vypadne nebo probíhá handover)
+if (backupClient) {
+    backupClient.once('clientReady', () => {
+        console.log(`[BACKUP] Bot ${backupClient.user.tag} je online a v pohotovosti (překryv handoveru: ${HANDOVER_OVERLAP_MS / 1000}s).`);
+
+        // Pokud při startu backupu už hlavní bot není připraven v kanálu, hned nastoupí
+        if (!manuallyDisconnected && !isBotReadyInTargetChannel(primaryState)) {
+            ensureBackupActive('BACKUP ready while PRIMARY missing').catch(() => {});
+        }
+    });
+
+    backupClient.on('voiceStateUpdate', (oldState, newState) => {
+        if (manuallyDisconnected) return;
+        if (newState.id !== backupClient.user?.id) return;
+
+        const backupNeeded = handoverInProgress || !isBotReadyInTargetChannel(primaryState);
+        if (backupNeeded && currentVoiceChannelId && newState.channelId !== currentVoiceChannelId) {
+            console.log(`[BACKUP] [VAROVÁNÍ] Backup byl přesunut nebo odpojen, když je potřeba (nyní: ${newState.channelId || 'žádný'}). Okamžitě ho vracím!`);
+            connectBotToVoice(backupState, { forceRecreate: true }).catch(() => {});
+        }
+    });
+
+    backupClient.on('error', (err) => {
+        console.error('[BACKUP] [CHYBA] Klient narazil na chybu:', err);
+    });
+}
+
+// Hlídací pes (Heartbeat) - každou minutu zkontroluje stav hlavního i backup bota
 setInterval(() => {
-    if (!client.isReady()) return;
+    if (!primaryClient.isReady()) return;
 
     if (manuallyDisconnected) {
         heartbeatFailCount = 0;
         return;
     }
 
-    const guildId = currentGuildId;
-    const channelId = currentVoiceChannelId;
-    if (!isConfiguredId(guildId, 'DOPLŇ_ID_SERVERU') || !isConfiguredId(channelId, 'DOPLŇ_ID_VOICE_KANALU')) return;
+    if (!isConfiguredId(currentGuildId, 'DOPLŇ_ID_SERVERU') || !isConfiguredId(currentVoiceChannelId, 'DOPLŇ_ID_VOICE_KANALU')) return;
 
-    const guild = client.guilds.cache.get(guildId);
-    const botVoiceChannelId = guild?.members.me?.voice?.channelId;
-    const isConnectionReady = Boolean(connection && connection.state.status === VoiceConnectionStatus.Ready);
-    const isInTargetChannel = botVoiceChannelId === channelId;
+    if (!isBotReadyInTargetChannel(primaryState)) {
+        ensureBackupActive('heartbeat').catch(() => {});
 
-    if (!isConnectionReady || !isInTargetChannel) {
         heartbeatFailCount++;
-        const forceRecreate = heartbeatFailCount >= 3;
         console.log(
-            `[HEARTBEAT] [VAROVÁNÍ] Voice není v pořádku (Ready: ${isConnectionReady}, Kanál: ${botVoiceChannelId || 'žádný'}, selhání #${heartbeatFailCount}). ` +
-            `Znovu se připojuji (forceRecreate: ${forceRecreate})...`
+            `[HEARTBEAT] [VAROVÁNÍ] PRIMARY není v pořádku (selhání #${heartbeatFailCount}, backup Ready: ${isBotReadyInTargetChannel(backupState)}).`
         );
-        connectToVoiceChannel({ forceRecreate });
 
-        // Po 5 selháních za sebou (5 minut) pošleme ping do Staffu
+        if (heartbeatFailCount >= 3) {
+            performSeamlessPrimaryRefresh('heartbeat').catch(() => {});
+        } else {
+            connectBotToVoice(primaryState, { forceRecreate: false }).catch(() => {});
+        }
+
         if (heartbeatFailCount >= 5) {
-            sendRestartPing(`Bot se nemůže připojit do voice kanálu již ${heartbeatFailCount} minut.`);
+            const backupStatus = isBotReadyInTargetChannel(backupState)
+                ? 'Backup bot aktuálně drží kanál.'
+                : 'Backup bot se zatím nepřipojil.';
+            sendRestartPing(`Hlavní bot se nemůže připojit do voice kanálu již ${heartbeatFailCount} minut. ${backupStatus}`);
         }
     } else {
         heartbeatFailCount = 0;
+        if (backupState.connection && !backupReleaseTimeout && !handoverInProgress) {
+            scheduleBackupRelease('heartbeat cleanup');
+        }
     }
 }, 60_000);
 
 // Korektní ukončení procesu (pro hosting / PM2 / Docker)
 function gracefulShutdown(signal) {
-    console.log(`[INFO] Přijat signál ${signal}, korektně ukončuji bota...`);
+    console.log(`[INFO] Přijat signál ${signal}, korektně ukončuji oba boty...`);
     manuallyDisconnected = true;
-    clearReconnectTimeout();
-    clearJoinTimeout();
-    destroyConnection();
-    client.destroy();
+    clearPrimaryReconnectTimeout();
+    clearBackupReleaseTimeout();
+    destroyBotConnection(primaryState);
+    destroyBotConnection(backupState);
+    primaryClient.destroy();
+    if (backupClient) {
+        backupClient.destroy();
+    }
     process.exit(0);
 }
 
@@ -504,7 +724,7 @@ process.on('uncaughtException', (error) => {
     console.error('[CHYBA] Nezachycená výjimka:', error);
 });
 
-// Přihlášení bota
+// Kontrola konfigurace a přihlášení obou botů
 if (!process.env.DISCORD_TOKEN || process.env.DISCORD_TOKEN === 'VAŠ_BOT_TOKEN_ZDE') {
     console.error('[KONFIGURACE] [CHYBA] Není vyplněn DISCORD_TOKEN v souboru .env!');
     process.exit(1);
@@ -519,6 +739,14 @@ if (!process.env.STAFF_CHANNEL_ID) {
     console.log('[KONFIGURACE] STAFF_CHANNEL_ID není nastavený. Restart pingy budou přeskočeny.');
 }
 
-client.login(process.env.DISCORD_TOKEN).catch(err => {
-    console.error('[CHYBA] Nepodařilo se přihlásit bota k Discord API. Zkontrolujte token v .env.', err);
+primaryClient.login(process.env.DISCORD_TOKEN).catch(err => {
+    console.error('[PRIMARY] [CHYBA] Nepodařilo se přihlásit hlavního bota k Discord API. Zkontrolujte DISCORD_TOKEN v .env.', err);
 });
+
+if (backupClient) {
+    backupClient.login(BACKUP_DISCORD_TOKEN).catch(err => {
+        console.error('[BACKUP] [CHYBA] Nepodařilo se přihlásit backup bota k Discord API. Zkontrolujte BACKUP_DISCORD_TOKEN v .env.', err);
+    });
+} else {
+    console.log('[KONFIGURACE] BACKUP_DISCORD_TOKEN není nastavený. Bot běží bez záložního bota.');
+}
