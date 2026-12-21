@@ -1,4 +1,6 @@
 require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
 const {
     Client,
     GatewayIntentBits,
@@ -18,6 +20,51 @@ const STAFF_CHANNEL_ID = process.env.STAFF_CHANNEL_ID;
 const OWNER_ID = process.env.OWNER_ID || '830153992810135663';
 const BACKUP_DISCORD_TOKEN = process.env.BACKUP_DISCORD_TOKEN;
 const HANDOVER_OVERLAP_MS = Number(process.env.HANDOVER_OVERLAP_MS) || 15_000;
+const DEFAULT_VOICE_CHANNEL_ID = '1225483174382145667';
+const PREVENTIVE_ROTATION_HOURS = Number(process.env.PREVENTIVE_ROTATION_HOURS) || 24;
+const PREVENTIVE_ROTATION_MS = PREVENTIVE_ROTATION_HOURS * 60 * 60 * 1000;
+const STATE_FILE = path.join(__dirname, 'state.json');
+
+function loadSavedState() {
+    try {
+        if (!fs.existsSync(STATE_FILE)) return {};
+        const raw = fs.readFileSync(STATE_FILE, 'utf8');
+        const parsed = JSON.parse(raw);
+        return {
+            guildId: typeof parsed.guildId === 'string' ? parsed.guildId : undefined,
+            voiceChannelId: typeof parsed.voiceChannelId === 'string' ? parsed.voiceChannelId : undefined
+        };
+    } catch (err) {
+        console.warn('[STAV] Nepodařilo se načíst state.json, použiji výchozí nastavení:', err.message);
+        return {};
+    }
+}
+
+function saveState(guildId, voiceChannelId) {
+    try {
+        fs.writeFileSync(
+            STATE_FILE,
+            JSON.stringify({ guildId, voiceChannelId, updatedAt: new Date().toISOString() }, null, 2),
+            'utf8'
+        );
+    } catch (err) {
+        console.error('[STAV] [CHYBA] Nepodařilo se uložit state.json:', err);
+    }
+}
+
+function formatUptime(ms) {
+    const totalSeconds = Math.floor(ms / 1000);
+    const days = Math.floor(totalSeconds / 86400);
+    const hours = Math.floor((totalSeconds % 86400) / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    const parts = [];
+    if (days > 0) parts.push(`${days}d`);
+    if (hours > 0 || days > 0) parts.push(`${hours}h`);
+    if (minutes > 0 || hours > 0 || days > 0) parts.push(`${minutes}m`);
+    parts.push(`${seconds}s`);
+    return parts.join(' ');
+}
 
 function isConfiguredSecret(value, placeholder) {
     return Boolean(value && value !== placeholder);
@@ -61,15 +108,22 @@ const backupState = {
     isConnecting: false
 };
 
-// Dynamická konfigurace za běhu
-let currentGuildId = process.env.GUILD_ID;
-let currentVoiceChannelId = process.env.VOICE_CHANNEL_ID;
+// Dynamická konfigurace za běhu (poslední kanál uložený ve state.json má přednost před .env)
+const savedState = loadSavedState();
+let currentGuildId = savedState.guildId || process.env.GUILD_ID;
+let currentVoiceChannelId = savedState.voiceChannelId || process.env.VOICE_CHANNEL_ID || DEFAULT_VOICE_CHANNEL_ID;
 
 // Sdílené příznaky a časovače
 let manuallyDisconnected = false;
 let primaryReconnectTimeout = null;
 let backupReleaseTimeout = null;
 let handoverInProgress = false;
+
+// Statistiky a preventivní rotace
+const botStartedAt = Date.now();
+let handoverCount = 0;
+let lastHandoverAt = null;
+let lastPreventiveRotationAt = Date.now();
 
 // Počítač selhání heartbeatu – po 5 selháních za sebou (= 5 minut) pošleme ping
 let heartbeatFailCount = 0;
@@ -93,7 +147,13 @@ const slashCommands = [
         ),
     new SlashCommandBuilder()
         .setName('leave')
-        .setDescription('Odpojí oba boty z hlasového kanálu a pozastaví automatické připojování.')
+        .setDescription('Odpojí oba boty z hlasového kanálu a pozastaví automatické připojování.'),
+    new SlashCommandBuilder()
+        .setName('status')
+        .setDescription('Zobrazí stav hlavního i backup bota, uptime a statistiky handoveru.'),
+    new SlashCommandBuilder()
+        .setName('handover')
+        .setDescription('Spustí ruční bezvýpadkové přepnutí mezi hlavním a backup botem (15s překryv).')
 ].map(cmd => cmd.toJSON());
 
 function isConfiguredId(value, placeholder) {
@@ -262,6 +322,9 @@ async function performSeamlessPrimaryRefresh(reason) {
 
         destroyBotConnection(primaryState);
         const primaryReady = await connectBotToVoice(primaryState, { forceRecreate: true, waitForReadyMs: 15_000 });
+
+        handoverCount++;
+        lastHandoverAt = Date.now();
 
         if (primaryReady && backupState.connection) {
             scheduleBackupRelease('seamless refresh dokončen');
@@ -494,7 +557,7 @@ async function registerSlashCommands() {
             const guild = primaryClient.guilds.cache.get(currentGuildId) || await primaryClient.guilds.fetch(currentGuildId);
             if (guild) {
                 await guild.commands.set(slashCommands);
-                console.log(`[INFO] Slash příkazy (/join, /leave) zaregistrovány na serveru ${guild.name} (${guild.id}).`);
+                console.log(`[INFO] Slash příkazy (/join, /leave, /status, /handover) zaregistrovány na serveru ${guild.name} (${guild.id}).`);
                 return;
             }
         }
@@ -504,7 +567,7 @@ async function registerSlashCommands() {
 
     try {
         await primaryClient.application.commands.set(slashCommands);
-        console.log('[INFO] Slash příkazy (/join, /leave) zaregistrovány globálně.');
+        console.log('[INFO] Slash příkazy (/join, /leave, /status, /handover) zaregistrovány globálně.');
     } catch (err) {
         console.error('[CHYBA] Nepodařilo se zaregistrovat slash příkazy:', err);
     }
@@ -557,13 +620,14 @@ primaryClient.on('interactionCreate', async (interaction) => {
 
         currentGuildId = interaction.guildId;
         currentVoiceChannelId = targetChannel.id;
+        saveState(currentGuildId, currentVoiceChannelId);
         heartbeatFailCount = 0;
         restartPingSent = false;
 
         await connectBotToVoice(primaryState, { forceRecreate: true });
 
         await interaction.editReply({
-            content: `Připojuji se do kanálu **${targetChannel.name}** a nastavuji ho jako výchozí (backup je v pohotovosti).`
+            content: `Připojuji se do kanálu **${targetChannel.name}** a nastavuji ho jako výchozí (uloženo do \`state.json\`, backup je v pohotovosti).`
         });
         return;
     }
@@ -579,6 +643,79 @@ primaryClient.on('interactionCreate', async (interaction) => {
         await interaction.reply({
             content: 'Oba boti (hlavní i backup) se odpojili z hlasového kanálu. Automatické připojování je pozastaveno do dalšího použití `/join`.',
             flags: MessageFlags.Ephemeral
+        });
+        return;
+    }
+
+    if (interaction.commandName === 'status') {
+        const primaryStatusText = isBotReadyInTargetChannel(primaryState)
+            ? `✅ Aktivní v kanálu (\`${primaryState.connection?.state.status}\`)`
+            : `⚠️ ${primaryState.connection?.state.status || 'odpojen'}`;
+
+        const backupStatusText = !backupClient
+            ? '⚪ Nenastaven'
+            : isBotReadyInTargetChannel(backupState)
+                ? '🛡️ Aktivní v kanálu'
+                : backupClient.isReady()
+                    ? '🟢 V pohotovosti (standby)'
+                    : '🔴 Offline';
+
+        const lastHandoverText = lastHandoverAt
+            ? `<t:${Math.floor(lastHandoverAt / 1000)}:R>`
+            : 'zatím žádný';
+
+        const nextRotationUnix = Math.floor((lastPreventiveRotationAt + PREVENTIVE_ROTATION_MS) / 1000);
+
+        await interaction.reply({
+            content:
+                `📊 **SpiritLink Status**\n` +
+                `• **Režim:** ${manuallyDisconnected ? '⏸️ Pozastaveno přes `/leave`' : '▶️ Aktivní (24/7)'}\n` +
+                `• **Uptime:** \`${formatUptime(Date.now() - botStartedAt)}\`\n` +
+                `• **Cílový kanál:** <#${currentVoiceChannelId}> (\`${currentVoiceChannelId}\`)\n` +
+                `• **Hlavní bot** (\`${primaryClient.user?.tag || 'neznámý'}\`): ${primaryStatusText}\n` +
+                `• **Backup bot** (\`${backupClient?.user?.tag || 'nenastaven'}\`): ${backupStatusText}\n` +
+                `• **Překryv handoveru:** \`${HANDOVER_OVERLAP_MS / 1000}s\`\n` +
+                `• **Počet handoverů:** \`${handoverCount}\` (poslední: ${lastHandoverText})\n` +
+                `• **Preventivní rotace:** každých \`${PREVENTIVE_ROTATION_HOURS}h\` (příští: <t:${nextRotationUnix}:R>)`,
+            flags: MessageFlags.Ephemeral
+        });
+        return;
+    }
+
+    if (interaction.commandName === 'handover') {
+        if (manuallyDisconnected) {
+            await interaction.reply({
+                content: 'Bot je momentálně odpojený přes `/leave`. Nejprve použij `/join`.',
+                flags: MessageFlags.Ephemeral
+            });
+            return;
+        }
+
+        if (!backupClient || !backupClient.isReady()) {
+            await interaction.reply({
+                content: 'Backup bot není online, nelze provést bezvýpadkový handover.',
+                flags: MessageFlags.Ephemeral
+            });
+            return;
+        }
+
+        if (handoverInProgress) {
+            await interaction.reply({
+                content: 'Handover už právě probíhá, počkej na jeho dokončení.',
+                flags: MessageFlags.Ephemeral
+            });
+            return;
+        }
+
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        lastPreventiveRotationAt = Date.now();
+        await performSeamlessPrimaryRefresh('ruční /handover');
+
+        const primaryOk = isBotReadyInTargetChannel(primaryState);
+        await interaction.editReply({
+            content: primaryOk
+                ? `✅ Handover dokončen s \`${HANDOVER_OVERLAP_MS / 1000}s\` překryvem. Hlavní bot je zpět v kanálu a backup se po překryvu odpojí.`
+                : `⚠️ Handover proběhl, ale hlavní bot ještě není \`Ready\`. Backup bot drží kanál.`
         });
     }
 });
@@ -696,6 +833,16 @@ setInterval(() => {
         }
     }
 }, 60_000);
+
+// Automatická preventivní rotace (každých PREVENTIVE_ROTATION_HOURS hodin)
+setInterval(() => {
+    if (!primaryClient.isReady() || manuallyDisconnected || handoverInProgress) return;
+    if ((Date.now() - lastPreventiveRotationAt) >= PREVENTIVE_ROTATION_MS) {
+        lastPreventiveRotationAt = Date.now();
+        console.log(`[ROTACE] Spouštím plánovanou preventivní výměnu po ${PREVENTIVE_ROTATION_HOURS}h...`);
+        performSeamlessPrimaryRefresh(`preventivní rotace po ${PREVENTIVE_ROTATION_HOURS}h`).catch(() => {});
+    }
+}, 10 * 60 * 1000);
 
 // Korektní ukončení procesu (pro hosting / PM2 / Docker)
 function gracefulShutdown(signal) {
