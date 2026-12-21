@@ -24,6 +24,9 @@ const client = new Client({
 // ID Staff kanálu pro notifikace o potřebném restartu
 const STAFF_CHANNEL_ID = process.env.STAFF_CHANNEL_ID;
 
+// ID majitele bota – jediný, kdo může používat /join a /leave
+const OWNER_ID = process.env.OWNER_ID || '830153992810135663';
+
 // Dynamická konfigurace za běhu
 let currentGuildId = process.env.GUILD_ID;
 let currentVoiceChannelId = process.env.VOICE_CHANNEL_ID;
@@ -326,6 +329,14 @@ async function registerSlashCommands() {
 // Zpracování slash příkazů
 client.on('interactionCreate', async (interaction) => {
     if (!interaction.isChatInputCommand()) return;
+
+    if (interaction.user.id !== OWNER_ID) {
+        await interaction.reply({
+            content: 'Tento příkaz může použít pouze majitel bota.',
+            flags: MessageFlags.Ephemeral
+        });
+        return;
+    }
 
     if (interaction.commandName === 'join') {
         if (!interaction.guild) {
